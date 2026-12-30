@@ -1,0 +1,35 @@
+runtime: cri
+shell: bash
+timeout: 60s
+max_output_bytes: 32768
+cri:
+  runtimeEndpoint: unix:///run/cri-dockerd.sock
+  instanceName: my-workspace
+  lifetime: 24h
+  conflictPolicy: Error
+  image: docker.io/library/debian:bookworm-slim
+  imagePullPolicy: IfNotPresent
+  command: ["sleep"]
+  args: ["infinity"]
+  workingDir: /tmp
+  resources:
+    limits:
+      cpu: "1000m"
+      memory: "1Gi"
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: false
+    capabilities:
+      drop: [ALL]
+  # To share an existing directory, uncomment both blocks and adjust the path.
+  # volumes:
+  #   - name: project
+  #     hostPath:
+  #       path: /absolute/path/to/project
+  #       type: Directory
+  # volumeMounts:
+  #   - name: project
+  #     mountPath: /workspace
+  #     readOnly: true

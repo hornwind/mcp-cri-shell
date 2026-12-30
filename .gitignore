@@ -1,0 +1,23 @@
+/mcp-cri-shell
+
+# Dependency directories (remove the comment below to include it)
+# vendor/
+.venv
+
+# env file
+.env
+
+# Binaries
+/bin/
+
+# Editor/IDE
+.idea/
+.vscode/
+
+.DS_Store
+:memory:
+
+__pycache__
+
+# Task files
+/.thoughts

@@ -1,0 +1,10 @@
+runtime: host
+shell: bash
+timeout: 60s
+max_output_bytes: 32768
+host:
+  workingDir: .
+  inheritEnv: [PATH, HOME, LANG, USER, TZ]
+  env:
+    - name: PAGER
+      value: cat

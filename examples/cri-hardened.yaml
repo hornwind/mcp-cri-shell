@@ -1,0 +1,42 @@
+runtime: cri
+shell: bash
+timeout: 60s
+max_output_bytes: 32768
+cri:
+  runtimeEndpoint: unix:///run/cri-dockerd.sock
+  instanceName: isolated-workspace
+  lifetime: 24h
+  conflictPolicy: Error
+  image: docker.io/library/debian:bookworm-slim
+  imagePullPolicy: IfNotPresent
+  command: ["sleep"]
+  args: ["infinity"]
+  workingDir: /workspace
+  env:
+    - name: HOME
+      value: /tmp
+  resources:
+    limits:
+      cpu: "1000m"
+      memory: "1Gi"
+  securityContext:
+    runAsUser: 65532
+    runAsGroup: 65532
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: [ALL]
+    seccompProfile:
+      type: RuntimeDefault
+  # Create this private directory on the host first. See docs/emptydir.md.
+  emptyDirRoot: /var/lib/mcp-cri-shell
+  volumes:
+    - name: tmp
+      emptyDir: {}
+    - name: workspace
+      emptyDir: {}
+  volumeMounts:
+    - name: tmp
+      mountPath: /tmp
+    - name: workspace
+      mountPath: /workspace
