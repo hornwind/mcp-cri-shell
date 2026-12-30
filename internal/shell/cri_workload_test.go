@@ -236,6 +236,15 @@ func TestExpectedWorkloadContainerPredicate(t *testing.T) {
 
 }
 
+func TestWorkloadSandboxName(t *testing.T) {
+	assert.Equal(t, "myenv-python", workloadSandboxName("myenv", "python"))
+	assert.Equal(t, "my-bot-dev-build", workloadSandboxName("My_Bot.Dev", "build"))
+	assert.Equal(t, strings.Repeat("x", 59)+"-cri", workloadSandboxName(strings.Repeat("x", 63), "cri"))
+	assert.Equal(t, strings.Repeat("x", 31)+"-"+strings.Repeat("y", 31),
+		workloadSandboxName(strings.Repeat("x", 63), strings.Repeat("y", 63)))
+	assert.Equal(t, "bot-build", workloadSandboxName("bot", "build"+strings.Repeat("-", 57)+"x"))
+}
+
 func TestWorkloadSandboxConfigMetadataUIDAndIsolation(t *testing.T) {
 	const sentinel = "server-env-sentinel-8f9c0a"
 	t.Setenv("SHELL_WORKLOAD_SERVER_SECRET", sentinel)

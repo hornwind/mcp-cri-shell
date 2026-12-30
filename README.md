@@ -109,6 +109,8 @@ Using Docker Engine on Linux? Follow the [cri-dockerd setup guide](docs/cri-dock
 
 Declare a global `cri` block for container environments. It requires an explicit `environments` mapping and a unique `cri.instanceName` per installation on the runtime. Run only one server per instance. Sharing an identity can cause one server to delete another's workloads. The default `cri.runtimeEndpoint` is `unix:///run/cri-dockerd.sock`. The two other global options are `emptyDirRoot` and `pruneUnconfiguredEnvironments`.
 
+New CRI sandboxes use `<instanceName>-<environment>`, for example `myenv-python`. The instance name is lowercased and dots and underscores become hyphens. Both parts share a 63-character limit. Display names can coincide, so discovery uses the full instance and environment labels.
+
 Use a CRI v1 Unix socket with a reachable loopback exec streaming endpoint. For cri-dockerd, configure `--streaming-bind-addr=127.0.0.1`. The server needs access to the runtime socket. Keep that socket out of container mounts. The image must contain the selected shell and a process that stays alive. The example uses Debian with `sleep infinity`.
 
 The following settings belong under each `environments.<name>.cri` block.

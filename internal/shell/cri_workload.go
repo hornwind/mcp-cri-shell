@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base32"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -51,7 +50,6 @@ const (
 	workloadCPUPeriodMicroseconds = 100000
 	workloadCPUQuotaScale         = 100
 
-	workloadSandboxNamePrefix = "shell-"
 	workloadMetadataAttempt   = 1
 	workloadConfigHashVersion = 2
 )
@@ -85,9 +83,12 @@ func isExpectedWorkloadContainer(container *runtimeapi.Container, instanceName, 
 }
 
 func workloadSandboxName(instanceName, environment string) string {
-	key := sha256.Sum256([]byte(instanceName + "\x00" + environment))
-	digest := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(key[:])
-	return workloadSandboxNamePrefix + strings.ToLower(digest)
+	// Share one DNS label between both ASCII names, reserving a hyphen.
+	const budget = 63 - 1
+	ownerLen := min(len(instanceName), max(budget/2, budget-len(environment)))
+	owner := strings.NewReplacer("_", "-", ".", "-").Replace(strings.ToLower(instanceName[:ownerLen]))
+	env := environment[:min(len(environment), budget-ownerLen)]
+	return strings.TrimRight(owner, "-") + "-" + strings.TrimRight(env, "-")
 }
 
 type imageClient interface {
