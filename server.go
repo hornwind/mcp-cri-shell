@@ -29,7 +29,7 @@ Detailed information includes the shell, working directory, execution limits, an
 Inspection does not start commands or create containers.`
 
 func newServer(lifetime context.Context, service *shell.Service) *mcp.Server {
-	server := mcp.NewServer(&mcp.Implementation{Name: "mcp-cri-shell", Version: "0.1.0"}, nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: "mcp-cri-shell", Version: buildVersion()}, nil)
 	server.AddTool(&mcp.Tool{
 		Name:        "execute_command",
 		Description: executeCommandToolDescription,

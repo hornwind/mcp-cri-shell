@@ -18,7 +18,7 @@ mkdir -m 0700 "$HOME/.local/share/mcp-cri-shell"
 realpath "$HOME/.local/share/mcp-cri-shell"
 ```
 
-Alternatively, for the path in the bundled example, an administrator can provision a **new** directory for the current account once. Substitute the service account and its group if MCP runs under a different identity.
+Alternatively, for the path in the example configuration, an administrator can provision a **new** directory for the current account once. Substitute the service account and its group if MCP runs under a different identity.
 
 ```sh
 sudo install -d -m 0700 -o "$(id -un)" -g "$(id -gn)" /var/lib/mcp-cri-shell
@@ -45,7 +45,7 @@ volumeMounts:
 
 Each volume uses exactly one source, `hostPath` or `emptyDir: {}`. Multiple mounts of one name share its contents. Different names get separate directories.
 
-Start the server through your harness with `./mcp-cri-shell --require-cri -config examples/cri-hardened.yaml`. Call `shell_info` with `{"environment":"development"}` to check the mount destinations. Call `execute_command` with `{"command":"id && echo ok > /tmp/check && cat /tmp/check"}` to confirm write access.
+Start the server through your MCP client with `mcp-cri-shell --require-cri -config examples/cri-hardened.yaml`. Call `shell_info` with `{"environment":"development"}` to check the mount destinations. Call `execute_command` with `{"command":"id && echo ok > /tmp/check && cat /tmp/check"}` to confirm write access.
 
 ## Lifetime and cleanup
 

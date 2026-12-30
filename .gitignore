@@ -9,6 +9,7 @@
 
 # Binaries
 /bin/
+/dist/
 
 # Editor/IDE
 .idea/

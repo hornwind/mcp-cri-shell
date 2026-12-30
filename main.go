@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -21,7 +22,20 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var version string
+
+func buildVersion() string {
+	if version != "" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+		return info.Main.Version
+	}
+	return "dev"
+}
+
 func main() {
+	showVersion := flag.Bool("version", false, "print the server version and exit")
 	path := flag.String("config", "", "YAML configuration (default: host shell)")
 	requireCRI := flag.Bool("require-cri", false, "require runtime: cri in every environment")
 	listen := flag.String("listen", "", "serve Streamable HTTP at a loopback IP:port instead of stdio")
@@ -34,6 +48,10 @@ func main() {
 	if flag.NArg() != 0 {
 		flag.Usage()
 		os.Exit(2)
+	}
+	if *showVersion {
+		fmt.Println(buildVersion())
+		return
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := run(ctx, *path, *listen, *requireCRI)

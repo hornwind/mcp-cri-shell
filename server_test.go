@@ -59,6 +59,8 @@ func TestStreamableHTTP(t *testing.T) {
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: endpoint, HTTPClient: &http.Client{Transport: bearerTransport{server.Client().Transport}}}, nil)
 	require.NoError(t, err)
 	defer session.Close()
+	require.NotEmpty(t, session.InitializeResult().ServerInfo.Version)
+	require.Equal(t, buildVersion(), session.InitializeResult().ServerInfo.Version)
 	tools, err := session.ListTools(ctx, nil)
 	require.NoError(t, err)
 	require.Len(t, tools.Tools, 2)
