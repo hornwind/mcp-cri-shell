@@ -125,6 +125,9 @@ type ShellSeccompProfile struct {
 // ShellEffective is the normalized shell configuration snapshot consumed by
 // the shell tool package.
 type ShellEffective struct {
+	Name           string
+	Description    string
+	Prewarm        bool
 	Runtime        string
 	Shell          string
 	Timeout        time.Duration
@@ -134,14 +137,13 @@ type ShellEffective struct {
 	CRI            ShellCRIEffective
 }
 
-// ShellConfig is the flat YAML configuration for the shell runtime. Nil pointer fields
-// mean a key was omitted and defaults apply; a non-nil pointer to an empty slice
-// or zero value is an explicit operator setting.
+// ShellConfig holds command and workload settings for one environment.
 type ShellConfig struct {
 	Runtime        string          `yaml:"runtime"`
+	Description    string          `yaml:"description"`
 	Shell          string          `yaml:"shell"`
 	Timeout        string          `yaml:"timeout"`
-	MaxOutputBytes int             `yaml:"max_output_bytes"`
+	MaxOutputBytes int             `yaml:"maxOutputBytes"`
 	Host           ShellHostConfig `yaml:"host"`
 	CRI            ShellCRIConfig  `yaml:"cri"`
 }
@@ -157,9 +159,10 @@ type ShellHostConfig struct {
 
 // ShellCRIConfig is the raw CRI-runtime block using Kubernetes-style keys.
 type ShellCRIConfig struct {
-	RuntimeEndpoint string                     `yaml:"runtimeEndpoint"`
-	InstanceName    string                     `yaml:"instanceName"`
-	EmptyDirRoot    string                     `yaml:"emptyDirRoot"`
+	RuntimeEndpoint string                     `yaml:"-"`
+	InstanceName    string                     `yaml:"-"`
+	EmptyDirRoot    string                     `yaml:"-"`
+	Prewarm         bool                       `yaml:"prewarm"`
 	Lifetime        string                     `yaml:"lifetime"`
 	ConflictPolicy  string                     `yaml:"conflictPolicy"`
 	Image           string                     `yaml:"image"`
@@ -224,7 +227,6 @@ func DefaultShellConfig() ShellConfig {
 		},
 		CRI: ShellCRIConfig{
 			RuntimeEndpoint: defaultShellCRIEndpoint,
-			InstanceName:    "default",
 			EmptyDirRoot:    "",
 			Lifetime:        defaultShellCRILifetimeText,
 			ConflictPolicy:  defaultShellCRIConflict,
@@ -263,6 +265,8 @@ func DefaultShellConfig() ShellConfig {
 // quantity cannot be resolved.
 func (s *ShellConfig) Effective() (ShellEffective, error) {
 	effective := ShellEffective{
+		Description:    s.Description,
+		Prewarm:        s.CRI.Prewarm,
 		Runtime:        s.Runtime,
 		Shell:          s.Shell,
 		MaxOutputBytes: s.MaxOutputBytes,
@@ -322,9 +326,6 @@ func (s *ShellConfig) Effective() (ShellEffective, error) {
 	cri.SeccompProfile.Type = shellSeccompRuntimeDefault
 	if s.CRI.SecurityContext.SeccompProfile != nil {
 		cri.SeccompProfile = *s.CRI.SecurityContext.SeccompProfile
-	}
-	if cri.InstanceName == "" {
-		cri.InstanceName = "default"
 	}
 	if cri.RuntimeEndpoint == "" {
 		cri.RuntimeEndpoint = defaultShellCRIEndpoint
@@ -406,6 +407,16 @@ func (s *ShellConfig) validate() error {
 			shellRuntimeCRI, shellRuntimeHost, s.Runtime,
 		)
 	}
+	if err := s.validateCommandSettings(); err != nil {
+		return err
+	}
+	if s.Runtime == shellRuntimeHost {
+		return s.Host.validate()
+	}
+	return s.CRI.validate()
+}
+
+func (s *ShellConfig) validateCommandSettings() error {
 	switch s.Shell {
 	case shellNameSH, shellNameBash, shellNameZsh:
 	default:
@@ -428,12 +439,9 @@ func (s *ShellConfig) validate() error {
 		)
 	}
 	if s.MaxOutputBytes <= 0 {
-		return fmt.Errorf("max_output_bytes must be a positive integer, got %d", s.MaxOutputBytes)
+		return fmt.Errorf("maxOutputBytes must be a positive integer, got %d", s.MaxOutputBytes)
 	}
-	if s.Runtime == shellRuntimeHost {
-		return s.Host.validate()
-	}
-	return s.CRI.validate()
+	return nil
 }
 
 func (h *ShellHostConfig) validate() error {
@@ -469,15 +477,6 @@ func (h *ShellHostConfig) validate() error {
 }
 
 func (c *ShellCRIConfig) validate() error {
-	if err := validateShellRuntimeEndpoint(c.RuntimeEndpoint); err != nil {
-		return err
-	}
-	if c.InstanceName != "" && !shellInstanceLabelValueRE.MatchString(c.InstanceName) {
-		return fmt.Errorf(
-			"cri.instanceName must be a valid Kubernetes label value: at most 63 characters from [A-Za-z0-9._-], starting and ending alphanumeric, got %q",
-			c.InstanceName,
-		)
-	}
 	lifetime, err := time.ParseDuration(c.Lifetime)
 	if err != nil {
 		return fmt.Errorf(
@@ -500,7 +499,7 @@ func (c *ShellCRIConfig) validate() error {
 		)
 	}
 	if c.Image == "" {
-		return fmt.Errorf("cri.image must not be empty when shell is enabled with runtime %q", shellRuntimeCRI)
+		return fmt.Errorf("cri.image is required when runtime is %q", shellRuntimeCRI)
 	}
 	if strings.ContainsRune(c.Image, '\x00') {
 		return fmt.Errorf("cri.image must not contain NUL; remove NUL bytes from the configured image and retry")
@@ -543,8 +542,10 @@ func (c *ShellCRIConfig) validate() error {
 	if err := c.SecurityContext.validate(); err != nil {
 		return err
 	}
-	if err := validateShellEmptyDirRoot(c.EmptyDirRoot, c.Volumes); err != nil {
-		return err
+	for i, volume := range c.Volumes {
+		if c.EmptyDirRoot == "" && volume.EmptyDir != nil {
+			return fmt.Errorf("cri.volumes[%d].emptyDir requires global cri.emptyDirRoot", i)
+		}
 	}
 	return validateShellVolumes(c.Volumes, c.VolumeMounts)
 }
@@ -777,17 +778,7 @@ func validateShellVolumes(volumes []ShellVolume, mounts []ShellVolumeMount) erro
 	return nil
 }
 
-func validateShellEmptyDirRoot(root string, volumes []ShellVolume) error {
-	hasEmptyDir := false
-	for _, volume := range volumes {
-		hasEmptyDir = hasEmptyDir || volume.EmptyDir != nil
-	}
-	if root == "" {
-		if hasEmptyDir {
-			return fmt.Errorf("cri.emptyDirRoot is required when cri.volumes uses emptyDir")
-		}
-		return nil
-	}
+func validateShellEmptyDirRoot(root string) error {
 	if strings.ContainsRune(root, '\x00') || !path.IsAbs(root) || path.Clean(root) != root {
 		return fmt.Errorf("cri.emptyDirRoot must be a clean absolute path")
 	}

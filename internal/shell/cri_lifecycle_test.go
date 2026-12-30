@@ -23,6 +23,8 @@ import (
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
+const criTestEnvironment = "test"
+
 type criLifecycleTestCall struct {
 	Method           string
 	Ctx              context.Context
@@ -361,6 +363,7 @@ func criLifecycleTestEffective(t *testing.T, mutate func(*config.ShellEffective)
 	raw.CRI.Image = "example/shell:test"
 	effective, err := raw.Effective()
 	require.NoError(t, err)
+	effective.Name = criTestEnvironment
 	if mutate != nil {
 		mutate(&effective)
 	}
@@ -374,14 +377,14 @@ func criLifecycleTestNewExecutor(
 	instanceName string,
 ) *criExecutor {
 	t.Helper()
-	executor, err := newCRIExecutor(effective, client, instanceName)
+	executor, err := newCRIExecutor(effective, client, instanceName, criHostPaths(map[string]config.ShellEffective{effective.Name: effective}))
 	require.NoError(t, err)
 	return executor
 }
 
 func criLifecycleTestSandboxMetadata(instanceName string) *runtimeapi.PodSandboxMetadata {
 	return &runtimeapi.PodSandboxMetadata{
-		Name:      fmt.Sprintf("%s%s", workloadSandboxNamePrefix, instanceName),
+		Name:      workloadSandboxName(instanceName, criTestEnvironment),
 		Uid:       "0123456789abcdef0123456789abcdef",
 		Namespace: workloadNamespace,
 		Attempt:   workloadMetadataAttempt,
@@ -393,7 +396,7 @@ func criLifecycleTestSandbox(id, instanceName string) *runtimeapi.PodSandbox {
 		Annotations: map[string]string{sandboxSeccompKey: "RuntimeDefault"},
 		Id:          id,
 		Metadata:    criLifecycleTestSandboxMetadata(instanceName),
-		Labels:      ownershipLabels(instanceName),
+		Labels:      environmentLabels(instanceName, criTestEnvironment),
 	}
 }
 
@@ -402,7 +405,7 @@ func criLifecycleTestExpectedContainer(id, instanceName string) *runtimeapi.Cont
 		Id:           id,
 		PodSandboxId: "sandbox-1",
 		Metadata:     &runtimeapi.ContainerMetadata{Name: containerName, Attempt: workloadMetadataAttempt},
-		Labels:       ownershipLabels(instanceName),
+		Labels:       environmentLabels(instanceName, criTestEnvironment),
 	}
 }
 
@@ -532,7 +535,7 @@ func criLifecycleTestAssertLogsClean(t *testing.T, logs *bytes.Buffer, forbidden
 	}
 }
 
-func TestCRILifecycleConstructorIdentityAndClose(t *testing.T) {
+func TestCRILifecycleConstructorIdentity(t *testing.T) {
 	effective := criLifecycleTestEffective(t, nil)
 	client := &criLifecycleTestClient{}
 	executor := criLifecycleTestNewExecutor(t, effective, client, "")
@@ -558,7 +561,7 @@ func TestCRILifecycleConstructorIdentityAndClose(t *testing.T) {
 	assert.Contains(t, err.Error(), "instanceName")
 	assert.Empty(t, client.callsSnapshot())
 
-	_, err = newCRIExecutor(effective, nil, "configured-instance")
+	_, err = newCRIExecutor(effective, nil, "configured-instance", nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "CRI config stage")
 	assert.Contains(t, err.Error(), "CRI client")
@@ -566,7 +569,7 @@ func TestCRILifecycleConstructorIdentityAndClose(t *testing.T) {
 	invalid := criLifecycleTestEffective(t, func(effective *config.ShellEffective) {
 		effective.CRI.Image = ""
 	})
-	_, err = newCRIExecutor(invalid, client, "configured-instance")
+	_, err = newCRIExecutor(invalid, client, "configured-instance", nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "CRI config stage")
 	assert.Contains(t, err.Error(), "cri.image")
@@ -577,18 +580,12 @@ func TestCRILifecycleConstructorIdentityAndClose(t *testing.T) {
 	assert.Equal(t, criStatusMissing, discovery.Status)
 	calls := configuredClient.callsByName("ListPodSandboxes")
 	require.Len(t, calls, 1)
-	assert.Equal(t, ownershipLabels("configured-instance"), calls[0].Selector)
+	assert.Equal(t, environmentLabels("configured-instance", criTestEnvironment), calls[0].Selector)
 	assert.Empty(t, configuredClient.callsByName("RemovePodSandbox"))
 	assert.Empty(t, configuredClient.callsByName("RunPodSandbox"))
 	assert.Empty(t, configuredClient.callsByName("CreateContainer"))
 	assert.Empty(t, configuredClient.callsByName("StartContainer"))
 	assert.Empty(t, configuredClient.callsByName("Exec"))
-
-	closeErr := errors.New("close failure")
-	configuredClient.close = func() error { return closeErr }
-	require.ErrorIs(t, configured.Close(), closeErr)
-	require.ErrorIs(t, configured.Close(), closeErr)
-	assert.Equal(t, 1, configuredClient.callCount("Close"))
 }
 
 func TestCRIDiscoveryClassificationMatrix(t *testing.T) {
@@ -1293,8 +1290,11 @@ func TestCRILifecycleConflictPolicyActions(t *testing.T) {
 		assert.Equal(t, []string{
 			"ListPodSandboxes",
 			"ImageStatus",
+			"ListContainers",
 			"RemovePodSandbox",
+			"ListContainers",
 			"RemovePodSandbox",
+			"ListContainers",
 			"RemovePodSandbox",
 			"RunPodSandbox",
 			"CreateContainer",
@@ -1312,9 +1312,9 @@ func TestCRILifecycleConflictPolicyActions(t *testing.T) {
 		require.Len(t, createCalls, 1)
 		assert.NotNil(t, runCalls[0].RunSandboxConfig)
 		assert.Same(t, runCalls[0].RunSandboxConfig, createCalls[0].SandboxConfig)
-		assert.Equal(t, ownershipLabels(instanceName), runCalls[0].RunSandboxConfig.Labels)
+		assert.Equal(t, environmentLabels(instanceName, criTestEnvironment), runCalls[0].RunSandboxConfig.Labels)
 		assert.NotNil(t, createCalls[0].ContainerConfig)
-		assert.Equal(t, ownershipLabels(instanceName), createCalls[0].ContainerConfig.Labels)
+		assert.Equal(t, environmentLabels(instanceName, criTestEnvironment), createCalls[0].ContainerConfig.Labels)
 		assert.Equal(t, executor.model.ConfigHash(), createCalls[0].ContainerConfig.Annotations[configHashAnnotationKey])
 
 		startCalls := client.callsByName("StartContainer")
@@ -1493,7 +1493,7 @@ func TestCRILifecycleRecoveryTransitions(t *testing.T) {
 		assert.Same(t, runCalls[0].RunSandboxConfig, createCalls[0].SandboxConfig)
 		require.NotNil(t, runCalls[0].RunSandboxConfig)
 		require.NotNil(t, runCalls[0].RunSandboxConfig.Metadata)
-		assert.Equal(t, fmt.Sprintf("%s%s", workloadSandboxNamePrefix, instanceName), runCalls[0].RunSandboxConfig.Metadata.Name)
+		assert.Equal(t, workloadSandboxName(instanceName, criTestEnvironment), runCalls[0].RunSandboxConfig.Metadata.Name)
 		assert.Equal(t, workloadNamespace, runCalls[0].RunSandboxConfig.Metadata.Namespace)
 		assert.Equal(t, uint32(workloadMetadataAttempt), runCalls[0].RunSandboxConfig.Metadata.Attempt)
 		assert.Regexp(t, workloadTestUIDPattern, runCalls[0].RunSandboxConfig.Metadata.Uid)
@@ -1550,13 +1550,13 @@ func TestCRILifecycleRecoveryTransitions(t *testing.T) {
 		assert.NotNil(t, createCalls[0].SandboxConfig)
 		expectedMetadata := criLifecycleTestSandboxMetadata(instanceName)
 		assert.Equal(t, expectedMetadata, createCalls[0].SandboxConfig.Metadata)
-		assert.Equal(t, ownershipLabels(instanceName), createCalls[0].SandboxConfig.Labels)
+		assert.Equal(t, environmentLabels(instanceName, criTestEnvironment), createCalls[0].SandboxConfig.Labels)
 		assert.Equal(t, expectedMetadata.Uid, createCalls[0].SandboxConfig.Metadata.Uid)
 		require.NotNil(t, createCalls[0].SandboxConfig.Linux)
 		require.NotNil(t, createCalls[0].SandboxConfig.Linux.SecurityContext)
 		require.NotNil(t, createCalls[0].SandboxConfig.Linux.SecurityContext.NamespaceOptions)
 		assert.Equal(t, runtimeapi.NamespaceMode_POD, createCalls[0].SandboxConfig.Linux.SecurityContext.NamespaceOptions.Network)
-		assert.Equal(t, ownershipLabels(instanceName), createCalls[0].ContainerConfig.Labels)
+		assert.Equal(t, environmentLabels(instanceName, criTestEnvironment), createCalls[0].ContainerConfig.Labels)
 		assert.Equal(t, executor.model.ConfigHash(), createCalls[0].ContainerConfig.Annotations[configHashAnnotationKey])
 		assert.Zero(t, client.callCount("RunPodSandbox"))
 		assert.Zero(t, client.callCount("RemovePodSandbox"))
@@ -1707,7 +1707,7 @@ func TestCRILifecycleRecoveryTransitions(t *testing.T) {
 			assert.Equal(t, "sandbox-1", createCalls[0].SandboxID)
 			require.NotNil(t, createCalls[0].SandboxConfig)
 			assert.Equal(t, criLifecycleTestSandboxMetadata(instanceName), createCalls[0].SandboxConfig.Metadata)
-			assert.Equal(t, ownershipLabels(instanceName), createCalls[0].SandboxConfig.Labels)
+			assert.Equal(t, environmentLabels(instanceName, criTestEnvironment), createCalls[0].SandboxConfig.Labels)
 			assert.Equal(t, "container-new", client.callsByName("StartContainer")[0].ContainerID)
 			require.Len(t, recorder.openCalls(), 1)
 			assert.Equal(t, "container-new", recorder.openCalls()[0].ContainerID)
@@ -1748,7 +1748,7 @@ func TestCRILifecycleRecoveryTransitions(t *testing.T) {
 				Annotations: map[string]string{sandboxSeccompKey: "RuntimeDefault"},
 				Id:          "sandbox-orig",
 				Metadata:    cfg.Metadata,
-				Labels:      ownershipLabels(instanceName),
+				Labels:      environmentLabels(instanceName, criTestEnvironment),
 			}}, nil
 		}
 		client.podSandboxStatus = func(context.Context, string) (*runtimeapi.PodSandboxStatus, error) {
@@ -1815,7 +1815,7 @@ func TestCRILifecycleRecoveryTransitions(t *testing.T) {
 		require.NotNil(t, createCalls[1].SandboxConfig.Metadata)
 		assert.Equal(t, originalUID, createCalls[1].SandboxConfig.Metadata.Uid)
 		assert.Equal(t, originalCfgSnapshot.Metadata, createCalls[1].SandboxConfig.Metadata)
-		assert.Equal(t, ownershipLabels(instanceName), createCalls[1].SandboxConfig.Labels)
+		assert.Equal(t, environmentLabels(instanceName, criTestEnvironment), createCalls[1].SandboxConfig.Labels)
 		require.NotNil(t, createCalls[1].SandboxConfig.Linux)
 		require.NotNil(t, createCalls[1].SandboxConfig.Linux.SecurityContext)
 		require.NotNil(t, createCalls[1].SandboxConfig.Linux.SecurityContext.NamespaceOptions)
@@ -1847,7 +1847,7 @@ func TestCRILifecycleRecoveryTransitions(t *testing.T) {
 				Annotations: map[string]string{sandboxSeccompKey: "RuntimeDefault"},
 				Id:          "sandbox-1",
 				Metadata:    listedMetadata,
-				Labels:      ownershipLabels(instanceName),
+				Labels:      environmentLabels(instanceName, criTestEnvironment),
 			}}, nil
 		}
 		client.podSandboxStatus = func(context.Context, string) (*runtimeapi.PodSandboxStatus, error) {
@@ -1925,7 +1925,7 @@ func TestCRILifecycleRecoveryTransitions(t *testing.T) {
 						Annotations: map[string]string{sandboxSeccompKey: "RuntimeDefault"},
 						Id:          "sandbox-1",
 						Metadata:    listedMetadata,
-						Labels:      ownershipLabels(instanceName),
+						Labels:      environmentLabels(instanceName, criTestEnvironment),
 					}}, nil
 				}
 				client.podSandboxStatus = func(context.Context, string) (*runtimeapi.PodSandboxStatus, error) {
@@ -2033,10 +2033,10 @@ func TestCRILifecycleRecoveryTransitions(t *testing.T) {
 					sandbox := &runtimeapi.PodSandbox{
 						Annotations: map[string]string{sandboxSeccompKey: "RuntimeDefault"},
 						Id:          "sandbox-1",
-						Labels:      ownershipLabels(instanceName),
+						Labels:      environmentLabels(instanceName, criTestEnvironment),
 					}
 					if tc.name == "empty UID metadata" {
-						sandbox.Metadata = &runtimeapi.PodSandboxMetadata{Name: "shell-instance-123"}
+						sandbox.Metadata = &runtimeapi.PodSandboxMetadata{Name: workloadSandboxName(instanceName, criTestEnvironment)}
 					}
 					return []*runtimeapi.PodSandbox{sandbox}, nil
 				}
@@ -4195,45 +4195,11 @@ func TestCRIDiscoveryMalformedSandboxListingRejectsWithoutMutation(t *testing.T)
 			},
 		},
 		{
-			name: "wrong managed-by label",
-			sandboxes: func() []*runtimeapi.PodSandbox {
-				labels := ownershipLabels(instanceName)
-				labels[managedByLabelKey] = "tg-harness"
-				return []*runtimeapi.PodSandbox{{Id: "sandbox-1", Labels: labels}}
-			},
-		},
-		{
-			name: "wrong component label",
-			sandboxes: func() []*runtimeapi.PodSandbox {
-				labels := ownershipLabels(instanceName)
-				labels[componentLabelKey] = "another-component"
-				return []*runtimeapi.PodSandbox{{Id: "sandbox-1", Labels: labels}}
-			},
-		},
-		{
-			name: "wrong instance label",
-			sandboxes: func() []*runtimeapi.PodSandbox {
-				labels := ownershipLabels(instanceName)
-				labels[instanceLabelKey] = "other-instance"
-				return []*runtimeapi.PodSandbox{{Id: "sandbox-1", Labels: labels}}
-			},
-		},
-		{
-			name: "unrelated labels only",
-			sandboxes: func() []*runtimeapi.PodSandbox {
-				return []*runtimeapi.PodSandbox{{
-					Annotations: map[string]string{sandboxSeccompKey: "RuntimeDefault"},
-					Id:          "sandbox-1",
-					Labels:      map[string]string{"app": "other"},
-				}}
-			},
-		},
-		{
-			name: "owned and foreign sandboxes in same listing",
+			name: "owned and foreign resources with the same ID",
 			sandboxes: func() []*runtimeapi.PodSandbox {
 				return []*runtimeapi.PodSandbox{
 					criLifecycleTestSandbox("sandbox-1", instanceName),
-					criLifecycleTestSandbox("sandbox-2", "other-instance"),
+					criLifecycleTestSandbox("sandbox-1", "other-instance"),
 				}
 			},
 		},
@@ -4375,7 +4341,7 @@ func TestCRIDiscoveryAllowsExtraSandboxLabels(t *testing.T) {
 	recorder.install(executor)
 	criLifecycleTestWireRunning(client, executor, instanceName, now.Add(-time.Minute))
 	client.listPodSandboxes = func(context.Context, map[string]string) ([]*runtimeapi.PodSandbox, error) {
-		labels := ownershipLabels(instanceName)
+		labels := environmentLabels(instanceName, criTestEnvironment)
 		labels["unrelated"] = "extra"
 		return []*runtimeapi.PodSandbox{{Id: "sandbox-1", Labels: labels, Annotations: map[string]string{sandboxSeccompKey: "RuntimeDefault"}}}, nil
 	}

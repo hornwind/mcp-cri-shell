@@ -18,11 +18,12 @@ import (
 	"github.com/hornwind/mcp-cri-shell/internal/config"
 	"github.com/hornwind/mcp-cri-shell/internal/shell"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/sys/unix"
 )
 
 func main() {
 	path := flag.String("config", "", "YAML configuration (default: host shell)")
-	requireCRI := flag.Bool("require-cri", false, "refuse to start without runtime: cri")
+	requireCRI := flag.Bool("require-cri", false, "require runtime: cri in every environment")
 	listen := flag.String("listen", "", "serve Streamable HTTP at a loopback IP:port instead of stdio")
 	flag.Parse()
 	flag.Visit(func(f *flag.Flag) {
@@ -42,16 +43,41 @@ func main() {
 	}
 }
 
+// The SDK wraps stdio without checking it. Reject unusable descriptors before prune.
+func checkStdio() error {
+	for _, stream := range []struct {
+		name         string
+		file         *os.File
+		requiredMode int
+	}{{"stdin", os.Stdin, unix.O_RDONLY}, {"stdout", os.Stdout, unix.O_WRONLY}} {
+		info, err := stream.file.Stat()
+		if err != nil {
+			return fmt.Errorf("check %s: %w", stream.name, err)
+		}
+		flags, err := unix.FcntlInt(stream.file.Fd(), unix.F_GETFL, 0)
+		if err != nil {
+			return fmt.Errorf("check %s: %w", stream.name, err)
+		}
+		mode := flags & unix.O_ACCMODE
+		if info.IsDir() || flags&unix.O_PATH != 0 || (mode != unix.O_RDWR && mode != stream.requiredMode) {
+			return fmt.Errorf("invalid %s for MCP stdio", stream.name)
+		}
+	}
+	return nil
+}
+
 func run(ctx context.Context, path, listen string, requireCRI bool) error {
 	cfg, err := config.Load(path)
 	if err != nil {
 		return err
 	}
-	if requireCRI && cfg.Runtime != "cri" {
-		return fmt.Errorf("--require-cri needs a configuration with runtime: cri")
-	}
-	if cfg.Runtime == "cri" && cfg.CRI.SeccompProfile.Type == "Unconfined" {
-		log.Print("WARNING: seccomp filtering is disabled for the CRI workload")
+	for name, env := range cfg.Environments {
+		if requireCRI && env.Runtime != "cri" {
+			return fmt.Errorf("--require-cri requires runtime: cri for every environment (found host environment %q)", name)
+		}
+		if env.Runtime == "cri" && env.CRI.SeccompProfile.Type == "Unconfined" {
+			log.Printf("WARNING: seccomp filtering is disabled for environment %q", name)
+		}
 	}
 	var listener net.Listener
 	var token string
@@ -72,6 +98,8 @@ func run(ctx context.Context, path, listen string, requireCRI bool) error {
 			return err
 		}
 		defer listener.Close()
+	} else if err := checkStdio(); err != nil {
+		return err
 	}
 	service, err := shell.NewService(cfg)
 	if err != nil {
@@ -80,20 +108,15 @@ func run(ctx context.Context, path, listen string, requireCRI bool) error {
 	defer service.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	server := newServer(ctx, service)
-	// Image pulls can outlast the client's initialization deadline.
-	ready := make(chan struct{})
-	go func() {
-		defer close(ready)
-		if err := service.Startup(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("CRI startup failed, execute_command will retry: %v", err)
-		}
-	}()
+	if err := service.Startup(ctx); err != nil {
+		cancel()
+		return err
+	}
 	defer func() {
 		cancel()
 		for session := range server.Sessions() {
 			_ = session.Close()
 		}
-		<-ready
 	}()
 	if listener == nil {
 		return server.Run(ctx, &mcp.StdioTransport{})

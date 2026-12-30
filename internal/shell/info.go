@@ -11,7 +11,34 @@ const (
 	shellRuntimeCRI  = "cri"
 )
 
+type environmentSummary struct {
+	Runtime     string `json:"runtime"`
+	Description string `json:"description,omitempty"`
+	Shell       string `json:"shell"`
+	WorkingDir  string `json:"working_dir"`
+	Image       string `json:"image,omitempty"`
+}
+type overviewDocument struct {
+	DefaultEnvironment string                        `json:"default_environment"`
+	Environments       map[string]environmentSummary `json:"environments"`
+}
+
+func overview(cfg config.Config) overviewDocument {
+	entries := make(map[string]environmentSummary, len(cfg.Environments))
+	for name, env := range cfg.Environments {
+		summary := environmentSummary{Runtime: env.Runtime, Description: env.Description, Shell: env.Shell, WorkingDir: env.Host.WorkingDir}
+		if env.Runtime == shellRuntimeCRI {
+			summary.Image = env.CRI.Image
+			summary.WorkingDir = env.CRI.WorkingDir
+		}
+		entries[name] = summary
+	}
+	return overviewDocument{DefaultEnvironment: cfg.DefaultEnvironment, Environments: entries}
+}
+
 type hostInfoDocument struct {
+	Environment    string `json:"environment"`
+	Description    string `json:"description,omitempty"`
 	Runtime        string `json:"runtime"`
 	Shell          string `json:"shell"`
 	Timeout        string `json:"timeout"`
@@ -20,6 +47,8 @@ type hostInfoDocument struct {
 }
 
 type criInfoDocument struct {
+	Environment       string              `json:"environment"`
+	Description       string              `json:"description,omitempty"`
 	Runtime           string              `json:"runtime"`
 	Shell             string              `json:"shell"`
 	Timeout           string              `json:"timeout"`
@@ -34,10 +63,10 @@ type criInfoDocument struct {
 
 type mountInfoDocument struct {
 	Name      string `json:"name"`
-	HostPath  string `json:"hostPath,omitempty"`
-	EmptyDir  bool   `json:"emptyDir,omitempty"`
-	MountPath string `json:"mountPath"`
-	ReadOnly  bool   `json:"readOnly"`
+	HostPath  string `json:"host_path,omitempty"`
+	EmptyDir  bool   `json:"empty_dir,omitempty"`
+	MountPath string `json:"mount_path"`
+	ReadOnly  bool   `json:"read_only"`
 }
 
 func buildHostInfoDocument(effective config.ShellEffective) (hostInfoDocument, error) {
@@ -46,6 +75,7 @@ func buildHostInfoDocument(effective config.ShellEffective) (hostInfoDocument, e
 		return hostInfoDocument{}, err
 	}
 	return hostInfoDocument{
+		Environment: effective.Name, Description: effective.Description,
 		Runtime:        shellRuntimeHost,
 		Shell:          effective.Shell,
 		Timeout:        effective.TimeoutText,
@@ -68,8 +98,8 @@ func buildCRIInfoDocument(
 		hostPath, ok := volumeHostPaths[mount.Name]
 		if !ok {
 			return criInfoDocument{}, fmt.Errorf(
-				"shell_info could not resolve cri.volumeMounts[%d].name %q to a volume under cri.volumes; fix the shell configuration and restart",
-				i, mount.Name,
+				"shell_info could not resolve environments.%s.cri.volumeMounts[%d].name %q to a volume under cri.volumes in that environment; fix the shell configuration and restart",
+				effective.Name, i, mount.Name,
 			)
 		}
 		mounts = append(mounts, mountInfoDocument{
@@ -82,6 +112,7 @@ func buildCRIInfoDocument(
 	}
 
 	return criInfoDocument{
+		Environment: effective.Name, Description: effective.Description,
 		Runtime:           shellRuntimeCRI,
 		Shell:             effective.Shell,
 		Timeout:           effective.TimeoutText,

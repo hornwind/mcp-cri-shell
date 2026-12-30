@@ -33,6 +33,7 @@ func workloadTestEffective(t *testing.T, mutate func(*config.ShellConfig)) confi
 	}
 	effective, err := raw.Effective()
 	require.NoError(t, err)
+	effective.Name = criTestEnvironment
 	return effective
 }
 
@@ -91,7 +92,7 @@ func workloadTestMount(name, mountPath string, readOnly bool) config.ShellVolume
 func workloadTestExpectedContainer(instanceName string) *runtimeapi.Container {
 	return &runtimeapi.Container{
 		Metadata: &runtimeapi.ContainerMetadata{Name: containerName},
-		Labels:   ownershipLabels(instanceName),
+		Labels:   environmentLabels(instanceName, criTestEnvironment),
 	}
 }
 
@@ -139,14 +140,14 @@ func TestWorkloadIdentityAndOwnershipLabels(t *testing.T) {
 	assert.NotContains(t, fresh, "extra")
 }
 
-func TestExpectedWorkloadContainerPredicateAndFinder(t *testing.T) {
+func TestExpectedWorkloadContainerPredicate(t *testing.T) {
 	const instance = "instance-42"
 
 	t.Run("expected container", func(t *testing.T) {
 		container := workloadTestExpectedContainer(instance)
-		assert.True(t, isExpectedWorkloadContainer(container, instance))
+		assert.True(t, isExpectedWorkloadContainer(container, instance, criTestEnvironment))
 		container.Labels["extra"] = "ignored"
-		assert.True(t, isExpectedWorkloadContainer(container, instance))
+		assert.True(t, isExpectedWorkloadContainer(container, instance, criTestEnvironment))
 	})
 
 	rejectCases := []struct {
@@ -229,34 +230,10 @@ func TestExpectedWorkloadContainerPredicateAndFinder(t *testing.T) {
 	}
 	for _, tc := range rejectCases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.False(t, isExpectedWorkloadContainer(tc.container(), instance))
+			assert.False(t, isExpectedWorkloadContainer(tc.container(), instance, criTestEnvironment))
 		})
 	}
 
-	t.Run("finder sole match", func(t *testing.T) {
-		expected := workloadTestExpectedContainer(instance)
-		unexpected := workloadTestExpectedContainer("instance-7")
-		found, ok := findExpectedWorkloadContainer([]*runtimeapi.Container{nil, unexpected, expected}, instance)
-		assert.True(t, ok)
-		assert.Same(t, expected, found)
-	})
-
-	t.Run("finder zero matches", func(t *testing.T) {
-		found, ok := findExpectedWorkloadContainer([]*runtimeapi.Container{
-			nil,
-			workloadTestExpectedContainer("instance-7"),
-		}, instance)
-		assert.False(t, ok)
-		assert.Nil(t, found)
-	})
-
-	t.Run("finder multiple matches", func(t *testing.T) {
-		first := workloadTestExpectedContainer(instance)
-		second := workloadTestExpectedContainer(instance)
-		found, ok := findExpectedWorkloadContainer([]*runtimeapi.Container{first, second}, instance)
-		assert.False(t, ok)
-		assert.Nil(t, found)
-	})
 }
 
 func TestWorkloadSandboxConfigMetadataUIDAndIsolation(t *testing.T) {
@@ -270,7 +247,7 @@ func TestWorkloadSandboxConfigMetadataUIDAndIsolation(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NotNil(t, first.Metadata)
-	assert.Equal(t, "shell-instance-42", first.Metadata.Name)
+	assert.Equal(t, workloadSandboxName("instance-42", criTestEnvironment), first.Metadata.Name)
 	assert.Equal(t, workloadNamespace, first.Metadata.Namespace)
 	assert.Equal(t, uint32(1), first.Metadata.Attempt)
 	assert.Regexp(t, workloadTestUIDPattern, first.Metadata.Uid)
@@ -280,7 +257,7 @@ func TestWorkloadSandboxConfigMetadataUIDAndIsolation(t *testing.T) {
 	assert.Regexp(t, workloadTestUIDPattern, second.Metadata.Uid)
 	assert.NotEqual(t, first.Metadata.Uid, second.Metadata.Uid)
 
-	assert.Equal(t, ownershipLabels("instance-42"), first.Labels)
+	assert.Equal(t, environmentLabels("instance-42", criTestEnvironment), first.Labels)
 	assert.Equal(t, "RuntimeDefault", first.Annotations[sandboxSeccompKey])
 	assert.Empty(t, first.Hostname)
 	assert.Empty(t, first.LogDirectory)
@@ -299,7 +276,7 @@ func TestWorkloadSandboxConfigMetadataUIDAndIsolation(t *testing.T) {
 	first.Labels[instanceLabelKey] = "tampered"
 	fresh, err := model.NewSandboxConfig("instance-42")
 	require.NoError(t, err)
-	assert.Equal(t, ownershipLabels("instance-42"), fresh.Labels)
+	assert.Equal(t, environmentLabels("instance-42", criTestEnvironment), fresh.Labels)
 	assert.Equal(t, "RuntimeDefault", fresh.Annotations[sandboxSeccompKey])
 	assert.NotEqual(t, fresh.Metadata.Uid, first.Metadata.Uid)
 
@@ -316,7 +293,7 @@ func TestWorkloadSandboxConfigMetadataUIDAndIsolation(t *testing.T) {
 	assert.Equal(t, "existing-uid", existing.Metadata.Uid)
 	assert.Equal(t, "existing-namespace", existing.Metadata.Namespace)
 	assert.Equal(t, uint32(3), existing.Metadata.Attempt)
-	assert.Equal(t, ownershipLabels("instance-42"), existing.Labels)
+	assert.Equal(t, environmentLabels("instance-42", criTestEnvironment), existing.Labels)
 	require.NotNil(t, existing.Linux)
 	require.NotNil(t, existing.Linux.SecurityContext)
 	require.NotNil(t, existing.Linux.SecurityContext.NamespaceOptions)
@@ -512,7 +489,7 @@ func TestWorkloadContainerConfigDefaultsAndResources(t *testing.T) {
 	require.NotNil(t, container.Metadata)
 	assert.Equal(t, containerName, container.Metadata.Name)
 	assert.Equal(t, uint32(1), container.Metadata.Attempt)
-	assert.Equal(t, ownershipLabels("instance-42"), container.Labels)
+	assert.Equal(t, environmentLabels("instance-42", criTestEnvironment), container.Labels)
 	assert.Equal(t, map[string]string{configHashAnnotationKey: model.ConfigHash()}, container.Annotations)
 	assert.Regexp(t, workloadTestHashPattern, model.ConfigHash())
 	assert.Equal(t, "example.test/shell:1", model.Image())
@@ -572,7 +549,7 @@ func TestWorkloadContainerConfigDefaultsAndResources(t *testing.T) {
 	container.Labels["extra"] = "tampered"
 	container.Annotations[configHashAnnotationKey] = "tampered"
 	fresh := model.NewContainerConfig("instance-42")
-	assert.Equal(t, ownershipLabels("instance-42"), fresh.Labels)
+	assert.Equal(t, environmentLabels("instance-42", criTestEnvironment), fresh.Labels)
 	assert.Equal(t, map[string]string{configHashAnnotationKey: model.ConfigHash()}, fresh.Annotations)
 
 	t.Run("resource limit mapping", func(t *testing.T) {
@@ -1263,9 +1240,9 @@ func TestWorkloadMetadataNoEnvLeakAndNoProvisioning(t *testing.T) {
 	require.NoError(t, err)
 	container := model.NewContainerConfig("instance-42")
 
-	assert.Equal(t, ownershipLabels("instance-42"), sandbox.Labels)
+	assert.Equal(t, environmentLabels("instance-42", criTestEnvironment), sandbox.Labels)
 	assert.Equal(t, map[string]string{sandboxSeccompKey: "RuntimeDefault"}, sandbox.Annotations)
-	assert.Equal(t, ownershipLabels("instance-42"), container.Labels)
+	assert.Equal(t, environmentLabels("instance-42", criTestEnvironment), container.Labels)
 	assert.Equal(t, map[string]string{configHashAnnotationKey: hash}, container.Annotations)
 
 	for _, metadata := range []struct {

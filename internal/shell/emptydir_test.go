@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -51,7 +52,6 @@ func TestEmptyDirLifecycle(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, info.Mounts[0].HostPath)
 		require.True(t, info.Mounts[0].EmptyDir)
-		require.NoError(t, e.Close())
 		return mounts[0].HostPath
 	}
 	first := create("first")
@@ -64,7 +64,7 @@ func TestEmptyDirLifecycle(t *testing.T) {
 	next := create("first")
 	require.DirExists(t, first)
 	old := client.callsByName("CreateContainer")[0].ContainerConfig
-	criLifecycleTestNewExecutor(t, cfg, client, "first").retireEmptyDirs(old.Annotations[emptyDirAnnotation])
+	require.NoError(t, criLifecycleTestNewExecutor(t, cfg, client, "first").emptyDirs().retire(emptyDirAnnotations(old.Annotations), nil, slog.Default()))
 	require.NotEqual(t, first, next)
 	require.NoDirExists(t, first)
 	require.DirExists(t, other)
@@ -118,9 +118,9 @@ func TestEmptyDirRejectsOverlappingHostPath(t *testing.T) {
 	alias := filepath.Join(base, "alias")
 	require.NoError(t, os.Symlink(root, alias))
 	for _, host := range []string{base, root, alias, filepath.Join(alias, "new")} {
-		e := &criExecutor{model: workloadModel{emptyDirRoot: root, volumes: []workloadVolume{{HostPath: host, Type: "DirectoryOrCreate"}}}}
+		e := &criExecutor{effective: config.ShellEffective{CRI: config.ShellCRIEffective{EmptyDirRoot: root}}, hostPaths: []criHostPath{{configPath: "environments.test.cri.volumes[0].hostPath.path", path: host}}}
 		require.ErrorContains(t, e.checkEmptyDirRoot(), "overlap")
-		require.NoDirExists(t, e.emptyDirParent())
+		require.NoDirExists(t, filepath.Join(root, e.emptyDirs().parent))
 	}
 }
 
@@ -134,4 +134,36 @@ func TestSandboxWithoutSeccompMarkerNeedsReplacement(t *testing.T) {
 	}
 	e := criLifecycleTestNewExecutor(t, criLifecycleTestEffective(t, nil), client, "instance-123")
 	require.Equal(t, criStatusUnready, e.Discover(t.Context()).Status)
+}
+
+func TestEmptyDirRechecksHostPathAfterImageLookup(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Chmod(root, 0700))
+	alias := filepath.Join(t.TempDir(), "alias")
+	require.NoError(t, os.Symlink(t.TempDir(), alias))
+	cfg := criLifecycleTestEffective(t, func(e *config.ShellEffective) {
+		e.CRI.EmptyDirRoot = root
+		e.CRI.Volumes = []config.ShellVolume{
+			{Name: "tmp", EmptyDir: &config.ShellEmptyDir{}},
+			{Name: "host", HostPath: config.ShellHostPath{Type: "Directory", Path: alias}},
+		}
+		e.CRI.VolumeMounts = []config.ShellVolumeMount{{Name: "tmp", MountPath: "/work"}, {Name: "host", MountPath: "/data"}}
+	})
+	const instance = "instance-123"
+	client := &criLifecycleTestClient{
+		imageStatus: func(context.Context, string) (*runtimeapi.Image, error) {
+			require.NoError(t, os.Remove(alias))
+			require.NoError(t, os.Symlink(root, alias))
+			return &runtimeapi.Image{}, nil
+		},
+	}
+	criLifecycleTestWireSingle(client, runtimeapi.PodSandboxState_SANDBOX_READY, []*runtimeapi.Container{
+		criLifecycleTestExpectedContainer("container-1", instance),
+	})
+	client.containerStatus = func(_ context.Context, id string) (*runtimeapi.ContainerStatus, error) {
+		return &runtimeapi.ContainerStatus{Id: id, State: runtimeapi.ContainerState_CONTAINER_EXITED}, nil
+	}
+	executor := criLifecycleTestNewExecutor(t, cfg, client, instance)
+	require.ErrorContains(t, executor.StartupEnsure(t.Context()), "must not overlap")
+	require.Equal(t, []string{"ListPodSandboxes", "PodSandboxStatus", "ListContainers", "ContainerStatus", "ImageStatus"}, client.methodNames())
 }

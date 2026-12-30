@@ -43,8 +43,8 @@ For the current login account, run `sudo usermod -aG docker "$USER"` if needed. 
 
 ## 4. Verify through MCP
 
-Build the binary using the [quick start](../README.md#quick-start). Configure the harness to run `./mcp-cri-shell --require-cri -config examples/cri.yaml` using absolute paths. The [example](../examples/cri.yaml) pulls Debian if missing. To use a local image, set `cri.image` to its exact tag and `cri.imagePullPolicy` to `Never`. We tested `astral/uv:python3.13-trixie` with Bash and `sleep 600`. Use a unique `cri.instanceName` for each installation.
+Build the binary using the [quick start](../README.md#quick-start). Configure the harness to run `./mcp-cri-shell --require-cri -config examples/cri.yaml` using absolute paths. The [example](../examples/cri.yaml) pulls Debian if missing. To use a local image, set `environments.development.cri.image` to its exact tag and `environments.development.cri.imagePullPolicy` to `Never`. We tested `astral/uv:python3.13-trixie` with Bash and `sleep 600`. Use a unique `cri.instanceName` for each installation.
 
-Call `execute_command` with `{"command":"pwd && cat /etc/os-release"}`, then call `shell_info` with `{}`. Expect `runtime` to be `cri`, `container_status` to be `running` and `image` to match your configuration. The workload stays up when MCP exits.
+Call `execute_command` with `{"command":"pwd && cat /etc/os-release"}`, then call `shell_info` with `{"environment":"development"}`. Expect `runtime` to be `cri`, `container_status` to be `running` and `image` to match your configuration. The workload stays up when MCP exits.
 
 If startup fails, check `sudo journalctl -u cri-dockerd.service -n 50 --no-pager`. For permission errors, check the groups and sandbox restrictions of the actual MCP process. If discovery works but commands fail to stream, check `--streaming-bind-addr=127.0.0.1` and ensure MCP can reach the adapter's loopback interface.

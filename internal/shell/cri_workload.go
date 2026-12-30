@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base32"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -28,9 +29,10 @@ const (
 	sandboxSeccompKey       = "mcp-cri-shell.io/sandbox-seccomp"
 	configHashAnnotationKey = "mcp-cri-shell.io/config-hash"
 
-	managedByLabelKey = "app.kubernetes.io/managed-by"
-	componentLabelKey = "app.kubernetes.io/component"
-	instanceLabelKey  = "app.kubernetes.io/instance"
+	managedByLabelKey   = "app.kubernetes.io/managed-by"
+	componentLabelKey   = "app.kubernetes.io/component"
+	instanceLabelKey    = "app.kubernetes.io/instance"
+	environmentLabelKey = "mcp-cri-shell.io/environment"
 
 	managedByValue = "mcp-cri-shell"
 	componentValue = "shell"
@@ -62,40 +64,30 @@ func ownershipLabels(instanceName string) map[string]string {
 	}
 }
 
-func isExpectedWorkloadContainer(container *runtimeapi.Container, instanceName string) bool {
-	if container == nil || container.Metadata == nil || container.Metadata.Name != containerName {
-		return false
-	}
-	managedBy, ok := container.Labels[managedByLabelKey]
-	if !ok || managedBy != managedByValue {
-		return false
-	}
-	component, ok := container.Labels[componentLabelKey]
-	if !ok || component != componentValue {
-		return false
-	}
-	instance, ok := container.Labels[instanceLabelKey]
-	if !ok || instance != instanceName {
-		return false
+func environmentLabels(instanceName, environment string) map[string]string {
+	labels := ownershipLabels(instanceName)
+	labels[environmentLabelKey] = environment
+	return labels
+}
+
+func matchesOwnership(labels, expected map[string]string) bool {
+	for key, value := range expected {
+		if actual, ok := labels[key]; !ok || actual != value {
+			return false
+		}
 	}
 	return true
 }
 
-func findExpectedWorkloadContainer(containers []*runtimeapi.Container, instanceName string) (*runtimeapi.Container, bool) {
-	var expected *runtimeapi.Container
-	for _, container := range containers {
-		if !isExpectedWorkloadContainer(container, instanceName) {
-			continue
-		}
-		if expected != nil {
-			return nil, false
-		}
-		expected = container
-	}
-	if expected == nil {
-		return nil, false
-	}
-	return expected, true
+func isExpectedWorkloadContainer(container *runtimeapi.Container, instanceName, environment string) bool {
+	return container.GetMetadata().GetName() == containerName &&
+		matchesOwnership(container.GetLabels(), environmentLabels(instanceName, environment))
+}
+
+func workloadSandboxName(instanceName, environment string) string {
+	key := sha256.Sum256([]byte(instanceName + "\x00" + environment))
+	digest := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(key[:])
+	return workloadSandboxNamePrefix + strings.ToLower(digest)
 }
 
 type imageClient interface {
@@ -126,7 +118,7 @@ func ensureImage(ctx context.Context, client imageClient, image, pullPolicy stri
 		return pullWorkloadImage(ctx, client, image)
 	}
 	return fmt.Errorf(
-		"image %q is not present on the runtime and cri.imagePullPolicy is %q; pre-pull the image or change cri.imagePullPolicy to %q or %q and retry",
+		"image %q is not present on the runtime and environments.<name>.cri.imagePullPolicy is %q; pre-pull the image or change environments.<name>.cri.imagePullPolicy to %q or %q and retry",
 		image,
 		workloadImagePullPolicyNever,
 		workloadImagePullPolicyIfNotPresent,
@@ -155,7 +147,7 @@ func validateWorkloadImagePullPolicy(pullPolicy string) error {
 		return nil
 	default:
 		return fmt.Errorf(
-			"cri.imagePullPolicy must be %q, %q, or %q, got %q; set a supported pull policy and retry",
+			"environments.<name>.cri.imagePullPolicy must be %q, %q, or %q, got %q; set a supported pull policy and retry",
 			workloadImagePullPolicyIfNotPresent,
 			workloadImagePullPolicyAlways,
 			workloadImagePullPolicyNever,
@@ -183,6 +175,7 @@ type workloadMount struct {
 }
 
 type workloadModel struct {
+	environment              string
 	image                    string
 	imagePullPolicy          string
 	command                  []string
@@ -213,11 +206,11 @@ func newWorkloadModel(cfg config.ShellEffective) (workloadModel, error) {
 		return workloadModel{}, err
 	}
 
-	command, err := copyWorkloadStrings(cri.Command, "cri.command")
+	command, err := copyWorkloadStrings(cri.Command, "environments.<name>.cri.command")
 	if err != nil {
 		return workloadModel{}, err
 	}
-	args, err := copyWorkloadStrings(cri.Args, "cri.args")
+	args, err := copyWorkloadStrings(cri.Args, "environments.<name>.cri.args")
 	if err != nil {
 		return workloadModel{}, err
 	}
@@ -246,10 +239,11 @@ func newWorkloadModel(cfg config.ShellEffective) (workloadModel, error) {
 		profile.Type = "RuntimeDefault"
 	case "RuntimeDefault", "Localhost", "Unconfined":
 	default:
-		return workloadModel{}, fmt.Errorf("unknown cri.securityContext.seccompProfile.type %q", profile.Type)
+		return workloadModel{}, fmt.Errorf("unknown environments.<name>.cri.securityContext.seccompProfile.type %q", profile.Type)
 	}
 
 	model := workloadModel{
+		environment:              cfg.Name,
 		seccomp:                  profile,
 		image:                    cri.Image,
 		imagePullPolicy:          cri.ImagePullPolicy,
@@ -307,7 +301,7 @@ func (m workloadModel) ProvisionVolumes() error {
 			}
 			if volume.Type != workloadHostPathTypeDirectoryOrCreate {
 				return fmt.Errorf(
-					"volume %q host path %q does not exist and hostPath type is %q; create the directory first, correct cri.volumes hostPath.path, or use hostPath type %q and retry",
+					"volume %q host path %q does not exist and hostPath type is %q; create the directory first, correct environments.<name>.cri.volumes hostPath.path, or use hostPath type %q and retry",
 					volume.Name,
 					volume.HostPath,
 					workloadHostPathTypeDirectory,
@@ -320,7 +314,7 @@ func (m workloadModel) ProvisionVolumes() error {
 			continue
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("volume %q host path %q exists but is not a directory; remove or replace it with a directory, or correct cri.volumes hostPath.path and retry", volume.Name, volume.HostPath)
+			return fmt.Errorf("volume %q host path %q exists but is not a directory; remove or replace it with a directory, or correct environments.<name>.cri.volumes hostPath.path and retry", volume.Name, volume.HostPath)
 		}
 	}
 	return nil
@@ -334,8 +328,8 @@ func (m workloadModel) NewSandboxConfig(instanceName string) (*runtimeapi.PodSan
 	if err != nil {
 		return nil, err
 	}
-	return buildWorkloadSandboxConfig(instanceName, &runtimeapi.PodSandboxMetadata{
-		Name:      fmt.Sprintf("%s%s", workloadSandboxNamePrefix, instanceName),
+	return m.buildSandboxConfig(instanceName, &runtimeapi.PodSandboxMetadata{
+		Name:      workloadSandboxName(instanceName, m.environment),
 		Uid:       uid,
 		Namespace: workloadNamespace,
 		Attempt:   workloadMetadataAttempt,
@@ -352,7 +346,7 @@ func (m workloadModel) NewSandboxConfigForExisting(
 	if metadata == nil || metadata.GetUid() == "" {
 		return nil, fmt.Errorf("cannot build sandbox config for the existing sandbox: the discovered pod sandbox metadata or UID is unavailable; do not create a container in an unidentified sandbox, verify the CRI runtime/adapter status output, then retry")
 	}
-	return buildWorkloadSandboxConfig(instanceName, &runtimeapi.PodSandboxMetadata{
+	return m.buildSandboxConfig(instanceName, &runtimeapi.PodSandboxMetadata{
 		Name:      metadata.GetName(),
 		Uid:       metadata.GetUid(),
 		Namespace: metadata.GetNamespace(),
@@ -360,14 +354,14 @@ func (m workloadModel) NewSandboxConfigForExisting(
 	}), nil
 }
 
-func buildWorkloadSandboxConfig(
+func (m workloadModel) buildSandboxConfig(
 	instanceName string,
 	metadata *runtimeapi.PodSandboxMetadata,
 ) *runtimeapi.PodSandboxConfig {
 	return &runtimeapi.PodSandboxConfig{
 		Metadata:    metadata,
 		Annotations: map[string]string{sandboxSeccompKey: "RuntimeDefault"},
-		Labels:      ownershipLabels(instanceName),
+		Labels:      environmentLabels(instanceName, m.environment),
 		Linux: &runtimeapi.LinuxPodSandboxConfig{
 			SecurityContext: &runtimeapi.LinuxSandboxSecurityContext{
 				Seccomp: &runtimeapi.SecurityProfile{ProfileType: runtimeapi.SecurityProfile_RuntimeDefault},
@@ -387,7 +381,7 @@ func (m workloadModel) NewContainerConfig(instanceName string) *runtimeapi.Conta
 		},
 		Image:       &runtimeapi.ImageSpec{Image: m.image},
 		WorkingDir:  m.workingDir,
-		Labels:      ownershipLabels(instanceName),
+		Labels:      environmentLabels(instanceName, m.environment),
 		Annotations: map[string]string{configHashAnnotationKey: m.configHash},
 		Linux: &runtimeapi.LinuxContainerConfig{
 			Resources:       m.newContainerResources(),
@@ -471,13 +465,13 @@ func newWorkloadSandboxUID() (string, error) {
 
 func validateWorkloadImage(image string) error {
 	if image == "" {
-		return fmt.Errorf("cri.image must not be empty; set the configured container image and retry")
+		return fmt.Errorf("environments.<name>.cri.image must not be empty; set the configured container image and retry")
 	}
 	if !utf8.ValidString(image) {
-		return fmt.Errorf("cri.image must be valid UTF-8; correct the configured image reference and retry")
+		return fmt.Errorf("environments.<name>.cri.image must be valid UTF-8; correct the configured image reference and retry")
 	}
 	if strings.ContainsRune(image, '\x00') {
-		return fmt.Errorf("cri.image must not contain NUL bytes; correct the configured image reference and retry")
+		return fmt.Errorf("environments.<name>.cri.image must not contain NUL bytes; correct the configured image reference and retry")
 	}
 	return nil
 }
@@ -502,13 +496,13 @@ func validateWorkloadWorkingDir(workingDir string) error {
 		return nil
 	}
 	if !utf8.ValidString(workingDir) {
-		return fmt.Errorf("cri.workingDir must be valid UTF-8; correct the configured working directory and retry")
+		return fmt.Errorf("environments.<name>.cri.workingDir must be valid UTF-8; correct the configured working directory and retry")
 	}
 	if strings.ContainsRune(workingDir, '\x00') {
-		return fmt.Errorf("cri.workingDir must not contain NUL bytes; correct the configured working directory and retry")
+		return fmt.Errorf("environments.<name>.cri.workingDir must not contain NUL bytes; correct the configured working directory and retry")
 	}
 	if !strings.HasPrefix(workingDir, "/") {
-		return fmt.Errorf("cri.workingDir must be an absolute container path starting with \"/\", got %q; use an absolute path or leave it empty to use the image working directory", workingDir)
+		return fmt.Errorf("environments.<name>.cri.workingDir must be an absolute container path starting with \"/\", got %q; use an absolute path or leave it empty to use the image working directory", workingDir)
 	}
 	return nil
 }
@@ -518,25 +512,25 @@ func buildWorkloadEnv(env []config.ShellEnvVar) ([]workloadEnv, error) {
 	seen := make(map[string]int, len(env))
 	for i, entry := range env {
 		if entry.Name == "" {
-			return nil, fmt.Errorf("cri.env[%d].name must not be empty; set a static environment variable name and retry", i)
+			return nil, fmt.Errorf("environments.<name>.cri.env[%d].name must not be empty; set a static environment variable name and retry", i)
 		}
 		if !utf8.ValidString(entry.Name) {
-			return nil, fmt.Errorf("cri.env[%d].name must be valid UTF-8; correct the environment variable name and retry", i)
+			return nil, fmt.Errorf("environments.<name>.cri.env[%d].name must be valid UTF-8; correct the environment variable name and retry", i)
 		}
 		if strings.ContainsRune(entry.Name, '\x00') {
-			return nil, fmt.Errorf("cri.env[%d].name must not contain NUL bytes; correct the environment variable name and retry", i)
+			return nil, fmt.Errorf("environments.<name>.cri.env[%d].name must not contain NUL bytes; correct the environment variable name and retry", i)
 		}
 		if strings.ContainsRune(entry.Name, '=') {
-			return nil, fmt.Errorf("cri.env[%d].name must not contain \"=\", got %q; use a valid environment variable name and retry", i, entry.Name)
+			return nil, fmt.Errorf("environments.<name>.cri.env[%d].name must not contain \"=\", got %q; use a valid environment variable name and retry", i, entry.Name)
 		}
 		if !utf8.ValidString(entry.Value) {
-			return nil, fmt.Errorf("cri.env[%d].value must be valid UTF-8; correct the value and retry", i)
+			return nil, fmt.Errorf("environments.<name>.cri.env[%d].value must be valid UTF-8; correct the value and retry", i)
 		}
 		if strings.ContainsRune(entry.Value, '\x00') {
-			return nil, fmt.Errorf("cri.env[%d].value must not contain NUL bytes; correct the value and retry", i)
+			return nil, fmt.Errorf("environments.<name>.cri.env[%d].value must not contain NUL bytes; correct the value and retry", i)
 		}
 		if first, ok := seen[entry.Name]; ok {
-			return nil, fmt.Errorf("cri.env[%d].name duplicates cri.env[%d].name (%q); static environment variable names must be unique", i, first, entry.Name)
+			return nil, fmt.Errorf("environments.<name>.cri.env[%d].name duplicates environments.<name>.cri.env[%d].name (%q); static environment variable names must be unique", i, first, entry.Name)
 		}
 		seen[entry.Name] = i
 		out = append(out, workloadEnv{Name: entry.Name, Value: entry.Value})
@@ -549,13 +543,13 @@ func buildWorkloadEnv(env []config.ShellEnvVar) ([]workloadEnv, error) {
 
 func validateWorkloadResources(cpuLimitMillis, memoryLimitBytes int64) error {
 	if cpuLimitMillis < 0 {
-		return fmt.Errorf("cri.resources.limits.cpu must not be negative, got %d milli-CPU; use 0 to disable the limit or a positive limit and retry", cpuLimitMillis)
+		return fmt.Errorf("environments.<name>.cri.resources.limits.cpu must not be negative, got %d milli-CPU; use 0 to disable the limit or a positive limit and retry", cpuLimitMillis)
 	}
 	if cpuLimitMillis > math.MaxInt64/workloadCPUQuotaScale {
-		return fmt.Errorf("cri.resources.limits.cpu limit %d milli-CPU is too large to convert to a CRI CPU quota; choose a smaller limit or 0 to disable it", cpuLimitMillis)
+		return fmt.Errorf("environments.<name>.cri.resources.limits.cpu limit %d milli-CPU is too large to convert to a CRI CPU quota; choose a smaller limit or 0 to disable it", cpuLimitMillis)
 	}
 	if memoryLimitBytes < 0 {
-		return fmt.Errorf("cri.resources.limits.memory must not be negative, got %d bytes; use 0 to disable the limit or a positive byte count and retry", memoryLimitBytes)
+		return fmt.Errorf("environments.<name>.cri.resources.limits.memory must not be negative, got %d bytes; use 0 to disable the limit or a positive byte count and retry", memoryLimitBytes)
 	}
 	return nil
 }
@@ -564,7 +558,7 @@ func normalizeWorkloadSecurity(cri config.ShellCRIEffective) (*int64, *int64, []
 	var runAsUser *int64
 	if cri.RunAsUser != nil {
 		if *cri.RunAsUser < 0 {
-			return nil, nil, nil, fmt.Errorf("cri.securityContext.runAsUser must be non-negative, got %d; set a non-negative user ID or omit it to use the image identity", *cri.RunAsUser)
+			return nil, nil, nil, fmt.Errorf("environments.<name>.cri.securityContext.runAsUser must be non-negative, got %d; set a non-negative user ID or omit it to use the image identity", *cri.RunAsUser)
 		}
 		runAsUser = new(*cri.RunAsUser)
 	}
@@ -572,10 +566,10 @@ func normalizeWorkloadSecurity(cri config.ShellCRIEffective) (*int64, *int64, []
 	var runAsGroup *int64
 	if cri.RunAsGroup != nil {
 		if *cri.RunAsGroup < 0 {
-			return nil, nil, nil, fmt.Errorf("cri.securityContext.runAsGroup must be non-negative, got %d; set a non-negative group ID or omit it", *cri.RunAsGroup)
+			return nil, nil, nil, fmt.Errorf("environments.<name>.cri.securityContext.runAsGroup must be non-negative, got %d; set a non-negative group ID or omit it", *cri.RunAsGroup)
 		}
 		if cri.RunAsUser == nil {
-			return nil, nil, nil, fmt.Errorf("cri.securityContext.runAsGroup requires cri.securityContext.runAsUser; set runAsUser or omit runAsGroup to use the image identity")
+			return nil, nil, nil, fmt.Errorf("environments.<name>.cri.securityContext.runAsGroup requires environments.<name>.cri.securityContext.runAsUser; set runAsUser or omit runAsGroup to use the image identity")
 		}
 		runAsGroup = new(*cri.RunAsGroup)
 	}
@@ -588,16 +582,16 @@ func normalizeWorkloadSecurity(cri config.ShellCRIEffective) (*int64, *int64, []
 	seen := make(map[string]int, len(drops))
 	for i, capability := range drops {
 		if capability == "" {
-			return nil, nil, nil, fmt.Errorf("cri.securityContext.capabilities.drop[%d] must not be empty; use a capability name such as \"ALL\" or remove the entry", i)
+			return nil, nil, nil, fmt.Errorf("environments.<name>.cri.securityContext.capabilities.drop[%d] must not be empty; use a capability name such as \"ALL\" or remove the entry", i)
 		}
 		if !utf8.ValidString(capability) {
-			return nil, nil, nil, fmt.Errorf("cri.securityContext.capabilities.drop[%d] must be valid UTF-8; correct the capability name and retry", i)
+			return nil, nil, nil, fmt.Errorf("environments.<name>.cri.securityContext.capabilities.drop[%d] must be valid UTF-8; correct the capability name and retry", i)
 		}
 		if strings.ContainsRune(capability, '\x00') {
-			return nil, nil, nil, fmt.Errorf("cri.securityContext.capabilities.drop[%d] must not contain NUL bytes; correct the capability name and retry", i)
+			return nil, nil, nil, fmt.Errorf("environments.<name>.cri.securityContext.capabilities.drop[%d] must not contain NUL bytes; correct the capability name and retry", i)
 		}
 		if first, ok := seen[capability]; ok {
-			return nil, nil, nil, fmt.Errorf("cri.securityContext.capabilities.drop[%d] duplicates drop[%d] (%q); capability drops must be unique", i, first, capability)
+			return nil, nil, nil, fmt.Errorf("environments.<name>.cri.securityContext.capabilities.drop[%d] duplicates drop[%d] (%q); capability drops must be unique", i, first, capability)
 		}
 		seen[capability] = i
 		dropCapabilities[i] = capability
@@ -611,16 +605,16 @@ func buildWorkloadVolumesAndMounts(configuredVolumes []config.ShellVolume, confi
 	volumeOrder := make([]workloadVolume, 0, len(configuredVolumes))
 	for i, entry := range configuredVolumes {
 		if entry.Name == "" {
-			return nil, nil, fmt.Errorf("cri.volumes[%d].name must not be empty; set a unique volume name and retry", i)
+			return nil, nil, fmt.Errorf("environments.<name>.cri.volumes[%d].name must not be empty; set a unique volume name and retry", i)
 		}
 		if !utf8.ValidString(entry.Name) {
-			return nil, nil, fmt.Errorf("cri.volumes[%d].name must be valid UTF-8; correct the volume name and retry", i)
+			return nil, nil, fmt.Errorf("environments.<name>.cri.volumes[%d].name must be valid UTF-8; correct the volume name and retry", i)
 		}
 		if strings.ContainsRune(entry.Name, '\x00') {
-			return nil, nil, fmt.Errorf("cri.volumes[%d].name must not contain NUL bytes; correct the volume name and retry", i)
+			return nil, nil, fmt.Errorf("environments.<name>.cri.volumes[%d].name must not contain NUL bytes; correct the volume name and retry", i)
 		}
 		if first, ok := volumeIndexByName[entry.Name]; ok {
-			return nil, nil, fmt.Errorf("cri.volumes[%d].name duplicates cri.volumes[%d].name (%q); volume names must be unique", i, first, entry.Name)
+			return nil, nil, fmt.Errorf("environments.<name>.cri.volumes[%d].name duplicates environments.<name>.cri.volumes[%d].name (%q); volume names must be unique", i, first, entry.Name)
 		}
 		volume := workloadVolume{Name: entry.Name, Type: "emptyDir"}
 		if entry.EmptyDir == nil {
@@ -640,23 +634,23 @@ func buildWorkloadVolumesAndMounts(configuredVolumes []config.ShellVolume, confi
 	mounts := make([]workloadMount, 0, len(configuredMounts))
 	for i, entry := range configuredMounts {
 		if entry.Name == "" {
-			return nil, nil, fmt.Errorf("cri.volumeMounts[%d].name must not be empty; reference a configured volume name and retry", i)
+			return nil, nil, fmt.Errorf("environments.<name>.cri.volumeMounts[%d].name must not be empty; reference a configured volume name and retry", i)
 		}
 		volume, ok := volumeByName[entry.Name]
 		if !ok {
-			return nil, nil, fmt.Errorf("cri.volumeMounts[%d].name references unknown volume %q; declare it under cri.volumes and retry", i, entry.Name)
+			return nil, nil, fmt.Errorf("environments.<name>.cri.volumeMounts[%d].name references unknown volume %q; declare it under environments.<name>.cri.volumes and retry", i, entry.Name)
 		}
 		if !utf8.ValidString(entry.MountPath) {
-			return nil, nil, fmt.Errorf("cri.volumeMounts[%d].mountPath must be valid UTF-8; correct the mount path and retry", i)
+			return nil, nil, fmt.Errorf("environments.<name>.cri.volumeMounts[%d].mountPath must be valid UTF-8; correct the mount path and retry", i)
 		}
 		if strings.ContainsRune(entry.MountPath, '\x00') {
-			return nil, nil, fmt.Errorf("cri.volumeMounts[%d].mountPath must not contain NUL bytes; correct the mount path and retry", i)
+			return nil, nil, fmt.Errorf("environments.<name>.cri.volumeMounts[%d].mountPath must not contain NUL bytes; correct the mount path and retry", i)
 		}
 		if !strings.HasPrefix(entry.MountPath, "/") {
-			return nil, nil, fmt.Errorf("cri.volumeMounts[%d].mountPath must be an absolute container path starting with \"/\", got %q; use an absolute path and retry", i, entry.MountPath)
+			return nil, nil, fmt.Errorf("environments.<name>.cri.volumeMounts[%d].mountPath must be an absolute container path starting with \"/\", got %q; use an absolute path and retry", i, entry.MountPath)
 		}
 		if first, duplicate := mountPathIndex[entry.MountPath]; duplicate {
-			return nil, nil, fmt.Errorf("cri.volumeMounts[%d].mountPath duplicates cri.volumeMounts[%d].mountPath (%q); mount paths must be unique", i, first, entry.MountPath)
+			return nil, nil, fmt.Errorf("environments.<name>.cri.volumeMounts[%d].mountPath duplicates environments.<name>.cri.volumeMounts[%d].mountPath (%q); mount paths must be unique", i, first, entry.MountPath)
 		}
 		mountPathIndex[entry.MountPath] = i
 		referenced[entry.Name] = true
@@ -680,7 +674,7 @@ func buildWorkloadVolumesAndMounts(configuredVolumes []config.ShellVolume, confi
 func validateWorkloadHostPath(index int, hostPath config.ShellHostPath) error {
 	if hostPath.Type != workloadHostPathTypeDirectory && hostPath.Type != workloadHostPathTypeDirectoryOrCreate {
 		return fmt.Errorf(
-			"cri.volumes[%d].hostPath.type must be %q or %q, got %q; use one of the supported hostPath types and retry",
+			"environments.<name>.cri.volumes[%d].hostPath.type must be %q or %q, got %q; use one of the supported hostPath types and retry",
 			index,
 			workloadHostPathTypeDirectory,
 			workloadHostPathTypeDirectoryOrCreate,
@@ -688,13 +682,13 @@ func validateWorkloadHostPath(index int, hostPath config.ShellHostPath) error {
 		)
 	}
 	if !utf8.ValidString(hostPath.Path) {
-		return fmt.Errorf("cri.volumes[%d].hostPath.path must be valid UTF-8; correct the path and retry", index)
+		return fmt.Errorf("environments.<name>.cri.volumes[%d].hostPath.path must be valid UTF-8; correct the path and retry", index)
 	}
 	if strings.ContainsRune(hostPath.Path, '\x00') {
-		return fmt.Errorf("cri.volumes[%d].hostPath.path must not contain NUL bytes; correct the path and retry", index)
+		return fmt.Errorf("environments.<name>.cri.volumes[%d].hostPath.path must not contain NUL bytes; correct the path and retry", index)
 	}
 	if !strings.HasPrefix(hostPath.Path, "/") {
-		return fmt.Errorf("cri.volumes[%d].hostPath.path must be an absolute host path starting with \"/\", got %q; use an absolute path and retry", index, hostPath.Path)
+		return fmt.Errorf("environments.<name>.cri.volumes[%d].hostPath.path must be an absolute host path starting with \"/\", got %q; use an absolute path and retry", index, hostPath.Path)
 	}
 	return nil
 }

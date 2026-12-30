@@ -330,20 +330,20 @@ func TestCRILauncherBackgroundControlOutput(t *testing.T) {
 }
 
 func TestCRILauncherMarkerErrors(t *testing.T) {
-	dirErr := newLauncherMarkerError(launcherMarkerDirError, false, "/missing dir", "")
+	dirErr := newLauncherMarkerError(launcherMarkerDirError, false, "/missing dir", "", criTestEnvironment)
 	assert.Contains(t, dirErr.Error(), "directory stage")
 	assert.Contains(t, dirErr.Error(), "/missing dir")
 	assert.Contains(t, dirErr.Error(), "foreground command was not started")
 	assert.Contains(t, dirErr.Error(), "not replayed")
 	assert.NotContains(t, dirErr.Error(), "background command")
 
-	bgDirErr := newLauncherMarkerError(launcherMarkerDirError, true, "/missing bg", "")
+	bgDirErr := newLauncherMarkerError(launcherMarkerDirError, true, "/missing bg", "", criTestEnvironment)
 	assert.Contains(t, bgDirErr.Error(), "directory stage")
 	assert.Contains(t, bgDirErr.Error(), "/missing bg")
 	assert.Contains(t, bgDirErr.Error(), "background command was not started")
 	assert.Contains(t, bgDirErr.Error(), "not replayed")
 
-	logErr := newLauncherMarkerError(launcherMarkerLogError, true, "", "/tmp/mcp-cri-shell-test.log")
+	logErr := newLauncherMarkerError(launcherMarkerLogError, true, "", "/tmp/mcp-cri-shell-test.log", criTestEnvironment)
 	assert.Contains(t, logErr.Error(), "log stage")
 	assert.Contains(t, logErr.Error(), "/tmp/mcp-cri-shell-test.log")
 	assert.Contains(t, logErr.Error(), "background launch failed")
@@ -351,12 +351,12 @@ func TestCRILauncherMarkerErrors(t *testing.T) {
 	assert.Contains(t, logErr.Error(), "writable /tmp")
 	assert.Contains(t, logErr.Error(), "read-only root filesystem")
 
-	fgLogErr := newLauncherMarkerError(launcherMarkerLogError, false, "", "")
+	fgLogErr := newLauncherMarkerError(launcherMarkerLogError, false, "", "", criTestEnvironment)
 	assert.Contains(t, fgLogErr.Error(), "log stage")
 	assert.Contains(t, fgLogErr.Error(), "foreground command")
 	assert.Contains(t, fgLogErr.Error(), "not started and was not replayed")
 
-	unknownErr := newLauncherMarkerError(launcherMarkerNone, false, "", "")
+	unknownErr := newLauncherMarkerError(launcherMarkerNone, false, "", "", criTestEnvironment)
 	assert.Contains(t, unknownErr.Error(), "did not report a recognizable error")
 	assert.Contains(t, unknownErr.Error(), "command was not replayed")
 	assert.Contains(t, unknownErr.Error(), "inspect the shared workload")
